@@ -157,7 +157,7 @@ fn collect_concat_to_like_string(parts: &[Hir]) -> Option<String> {
 }
 
 /// Returns a str represented by `Literal` if it contains a valid utf8
-/// sequence and is safe for like (has no '%' and '_')
+/// sequence and is safe for like (has no '%', '_', and '\\')
 fn like_str_from_literal(l: &Literal) -> Option<&str> {
     // if not utf8, no good
     let s = std::str::from_utf8(&l.0).ok()?;
@@ -178,7 +178,7 @@ fn str_from_literal(l: &Literal) -> Option<&str> {
 }
 
 fn is_safe_for_like(c: char) -> bool {
-    (c != '%') && (c != '_')
+    !matches!(c, '%' | '_' | '\\')
 }
 
 /// Returns true if the elements in a `Concat` pattern are:
@@ -321,11 +321,22 @@ fn lower_simple(mode: &OperatorMode, left: &Expr, hir: &Hir) -> Option<Expr> {
             return Some(mode.expr(Box::new(left.clone()), format!("%{s}%")));
         }
         HirKind::Concat(inner) if is_anchored_literal(inner) => {
+            // `=` is not correct without the case, and `ILIKE` without a wildcard is.
+            if mode.i {
+                let literal = match inner.len() {
+                    2 => "",
+                    _ => match inner[1].kind() {
+                        HirKind::Literal(l) => like_str_from_literal(l)?,
+                        _ => return None,
+                    },
+                };
+                return Some(mode.expr(Box::new(left.clone()), literal.to_owned()));
+            }
             return anchored_literal_to_expr(inner).map(|right| {
                 mode.expr_matches_literal(Box::new(left.clone()), Box::new(right))
             });
         }
-        HirKind::Concat(inner) if is_anchored_capture(inner) => {
+        HirKind::Concat(inner) if !mode.i && is_anchored_capture(inner) => {
             return anchored_alternation_to_exprs(inner)
                 .map(|right| left.clone().in_list(right, mode.not));
         }

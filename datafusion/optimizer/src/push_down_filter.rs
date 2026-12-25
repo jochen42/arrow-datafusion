@@ -568,6 +568,10 @@ fn infer_join_predicates(
     predicates: &[Expr],
     on_filters: &[Expr],
 ) -> Result<Vec<Expr>> {
+    // `NOT IN` needs the NULL values of the subquery. An inferred predicate removes them.
+    if join.null_aware {
+        return Ok(vec![]);
+    }
     // Only allow both side key is column.
     let join_col_keys = join
         .on

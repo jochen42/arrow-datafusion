@@ -57,7 +57,7 @@ use datafusion_expr::Operator;
 use datafusion_physical_expr::equivalence::ProjectionMapping;
 use datafusion_physical_expr::expressions::{BinaryExpr, Column, Literal, lit};
 use datafusion_physical_expr::intervals::utils::check_support;
-use datafusion_physical_expr::utils::{collect_columns, reassign_expr_columns};
+use datafusion_physical_expr::utils::reassign_expr_columns;
 use datafusion_physical_expr::{
     AcrossPartitions, AnalysisContext, ConstExpr, EquivalenceProperties, ExprBoundaries,
     PhysicalExpr, analyze, conjunction, split_conjunction,
@@ -102,12 +102,7 @@ impl FilterExec {
         match predicate.data_type(input.schema().as_ref())? {
             DataType::Boolean => {
                 let default_selectivity = FILTER_EXEC_DEFAULT_SELECTIVITY;
-                let cache = Self::compute_properties(
-                    &input,
-                    &predicate,
-                    default_selectivity,
-                    None,
-                )?;
+                let cache = Self::compute_properties(&input, &predicate, None)?;
                 Ok(Self {
                     predicate,
                     input: Arc::clone(&input),
@@ -151,12 +146,8 @@ impl FilterExec {
             None => None,
         };
 
-        let cache = Self::compute_properties(
-            &self.input,
-            &self.predicate,
-            self.default_selectivity,
-            projection.as_ref(),
-        )?;
+        let cache =
+            Self::compute_properties(&self.input, &self.predicate, projection.as_ref())?;
         Ok(Self {
             predicate: Arc::clone(&self.predicate),
             input: Arc::clone(&self.input),
@@ -296,37 +287,17 @@ impl FilterExec {
     fn compute_properties(
         input: &Arc<dyn ExecutionPlan>,
         predicate: &Arc<dyn PhysicalExpr>,
-        default_selectivity: u8,
         projection: Option<&Vec<usize>>,
     ) -> Result<PlanProperties> {
         // Combine the equal predicates with the input equivalence properties
         // to construct the equivalence properties:
-        let schema = input.schema();
-        let stats = Self::statistics_helper(
-            &schema,
-            input.partition_statistics(None)?,
-            predicate,
-            default_selectivity,
-        )?;
         let mut eq_properties = input.equivalence_properties().clone();
         let (equal_pairs, _) = collect_columns_from_predicate_inner(predicate);
         for (lhs, rhs) in equal_pairs {
             eq_properties.add_equal_conditions(Arc::clone(lhs), Arc::clone(rhs))?
         }
-        // Add the columns that have only one viable value (singleton) after
-        // filtering to constants.
-        let constants = collect_columns(predicate)
-            .into_iter()
-            .filter(|column| stats.column_statistics[column.index()].is_singleton())
-            .map(|column| {
-                let value = stats.column_statistics[column.index()]
-                    .min_value
-                    .get_value();
-                let expr = Arc::new(column) as _;
-                ConstExpr::new(expr, AcrossPartitions::Uniform(value.cloned()))
-            });
-        // This is for statistics
-        eq_properties.add_constants(constants)?;
+        // A column with one possible value in the statistics is not always a constant: the
+        // interval analysis gives 50 for `k` in `k / 10 = 5`. Thus only `column = value` counts.
         // This is for logical constant (for example: a = '1', then a could be marked as a constant)
         // to do: how to deal with multiple situation to represent = (for example c1 between 0 and 0)
         eq_properties.add_constants(Self::extend_constants(input, predicate))?;
@@ -617,7 +588,6 @@ impl ExecutionPlan for FilterExec {
                 cache: Self::compute_properties(
                     &filter_input,
                     &new_predicate,
-                    self.default_selectivity,
                     self.projection.as_ref(),
                 )?,
                 projection: self.projection.clone(),

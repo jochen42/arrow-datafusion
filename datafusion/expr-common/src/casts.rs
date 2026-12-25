@@ -50,6 +50,39 @@ pub fn try_cast_literal_to_type(
         .or_else(|| try_cast_binary(lit_value, target_type))
 }
 
+/// Returns true if two different values can have the same result after the cast, or if the cast
+/// moves the values. Then `CAST(col AS type) = literal` is not `col = literal`: each nanosecond of
+/// a second has the same value after a cast to seconds.
+pub fn is_lossy_cast(from: &DataType, to: &DataType) -> bool {
+    use DataType::*;
+    let scale = |data_type: &DataType| match data_type {
+        Decimal32(_, scale) | Decimal64(_, scale) | Decimal128(_, scale) => Some(*scale),
+        data_type if data_type.is_integer() => Some(0),
+        _ => None,
+    };
+    match (from, to) {
+        (Dictionary(_, from), to) => is_lossy_cast(from, to),
+        (from, Dictionary(_, to)) => is_lossy_cast(from, to),
+        (Timestamp(from, from_zone), Timestamp(to, to_zone)) => {
+            // A cast between a local time and a time with a zone moves the value by the offset.
+            let is_utc = |zone: &str| matches!(zone, "UTC" | "+00:00" | "Z");
+            let moves = match (from_zone, to_zone) {
+                (None, Some(zone)) | (Some(zone), None) => !is_utc(zone),
+                _ => false,
+            };
+            // The units have the order from the second to the nanosecond.
+            moves || from > to
+        }
+        (Timestamp(_, _), Date32 | Date64) | (Date64, Date32) => true,
+        (from, to) if from.is_floating() => {
+            to.is_integer()
+                || to.is_decimal()
+                || to.is_floating() && from.primitive_width() > to.primitive_width()
+        }
+        _ => matches!((scale(from), scale(to)), (Some(from), Some(to)) if from > to),
+    }
+}
+
 /// Returns true if unwrap_cast_in_comparison supports this data type
 pub fn is_supported_type(data_type: &DataType) -> bool {
     is_supported_numeric_type(data_type)

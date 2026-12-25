@@ -255,6 +255,15 @@ pub fn propagate_arithmetic(
     left_child: &Interval,
     right_child: &Interval,
 ) -> Result<Option<(Interval, Interval)>> {
+    // The division of integers and decimals removes digits, thus a multiplication does not give the
+    // range of the operands: `x / 10 = 5` is true for each `x` from 50 to 59.
+    let exact = |interval: &Interval| {
+        let data_type = interval.data_type();
+        !data_type.is_integer() && !data_type.is_decimal()
+    };
+    if *op == Operator::Divide && !(exact(left_child) && exact(right_child)) {
+        return Ok(Some((left_child.clone(), right_child.clone())));
+    }
     let inverse_op = get_inverse_op(*op)?;
     match (left_child.data_type(), right_child.data_type()) {
         // If we have a child whose type is a time interval (i.e. DataType::Interval),
@@ -1709,6 +1718,18 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn a_division_that_removes_digits_does_not_shrink_the_operands() -> Result<()> {
+        let left = Interval::make(Some(0_i64), Some(119_i64))?;
+        let right = Interval::make(Some(10_i64), Some(10_i64))?;
+        let five = Interval::make(Some(5_i64), Some(5_i64))?;
+        assert_eq!(
+            propagate_arithmetic(&Operator::Divide, &five, &left, &right)?,
+            Some((left, right))
+        );
         Ok(())
     }
 }

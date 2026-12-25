@@ -27,6 +27,7 @@ use arrow::datatypes::{DataType, DataType::*, FieldRef, Schema};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::format::DEFAULT_FORMAT_OPTIONS;
 use datafusion_common::{Result, not_impl_err};
+use datafusion_expr_common::casts::is_lossy_cast;
 use datafusion_expr_common::columnar_value::ColumnarValue;
 use datafusion_expr_common::interval_arithmetic::Interval;
 use datafusion_expr_common::sort_properties::ExprProperties;
@@ -190,6 +191,11 @@ impl PhysicalExpr for CastExpr {
         let child_interval = children[0];
         // Get child's datatype:
         let cast_type = child_interval.data_type();
+        // Different values of the child can have the same result. The range of the result, in the
+        // type of the child, does not contain all of them: `CAST(x AS INT) = 5` is true for 5.4.
+        if is_lossy_cast(&cast_type, &self.cast_type) {
+            return Ok(Some(vec![child_interval.clone()]));
+        }
         Ok(Some(vec![
             interval.cast_to(&cast_type, &DEFAULT_SAFE_CAST_OPTIONS)?,
         ]))

@@ -59,7 +59,9 @@ use datafusion_common::{Result, ScalarValue};
 use datafusion_common::{internal_err, tree_node::Transformed};
 use datafusion_expr::{BinaryExpr, lit};
 use datafusion_expr::{Cast, Expr, Operator, TryCast, simplify::SimplifyInfo};
-use datafusion_expr_common::casts::{is_supported_type, try_cast_literal_to_type};
+use datafusion_expr_common::casts::{
+    is_lossy_cast, is_supported_type, try_cast_literal_to_type,
+};
 
 pub(super) fn unwrap_cast_in_comparison_for_binary<S: SimplifyInfo>(
     info: &S,
@@ -115,16 +117,22 @@ pub(super) fn is_cast_expr_and_support_unwrap_cast_in_comparison_for_binary<
     match (expr, literal) {
         (
             Expr::TryCast(TryCast {
-                expr: left_expr, ..
+                expr: left_expr,
+                data_type,
             })
             | Expr::Cast(Cast {
-                expr: left_expr, ..
+                expr: left_expr,
+                data_type,
             }),
             Expr::Literal(lit_val, _),
         ) => {
             let Ok(expr_type) = info.get_data_type(left_expr) else {
                 return false;
             };
+
+            if is_lossy_cast(&expr_type, data_type) {
+                return false;
+            }
 
             let Ok(lit_type) = info.get_data_type(literal) else {
                 return false;
@@ -150,10 +158,12 @@ pub(super) fn is_cast_expr_and_support_unwrap_cast_in_comparison_for_inlist<
     list: &[Expr],
 ) -> bool {
     let (Expr::TryCast(TryCast {
-        expr: left_expr, ..
+        expr: left_expr,
+        data_type,
     })
     | Expr::Cast(Cast {
-        expr: left_expr, ..
+        expr: left_expr,
+        data_type,
     })) = expr
     else {
         return false;
@@ -163,7 +173,7 @@ pub(super) fn is_cast_expr_and_support_unwrap_cast_in_comparison_for_inlist<
         return false;
     };
 
-    if !is_supported_type(&expr_type) {
+    if !is_supported_type(&expr_type) || is_lossy_cast(&expr_type, data_type) {
         return false;
     }
 
@@ -413,11 +423,13 @@ mod tests {
     #[test]
     fn test_unwrap_cast_with_decimal_lit_comparison() {
         let schema = expr_test_schema();
-        // integer to decimal
-        // c3 < INT64(16) -> c3 < (CAST(INT64(16) AS DECIMAL(18,2));
-        let expr_lt = try_cast(col("c3"), DataType::Int64).lt(lit(16i64));
-        let expected = col("c3").lt(lit_decimal(1600, 18, 2));
-        assert_eq!(optimize_test(expr_lt, &schema), expected);
+        // The cast to an integer, or to a smaller scale, gives different values the same result.
+        for expr in [
+            try_cast(col("c3"), DataType::Int64).gt(lit(16i64)),
+            cast(col("c3"), DataType::Decimal128(10, 0)).eq(lit_decimal(123, 10, 0)),
+        ] {
+            assert_eq!(optimize_test(expr.clone(), &schema), expr);
+        }
 
         // c3 < INT64(NULL)
         let c1_lt_lit_null = cast(col("c3"), DataType::Int64).lt(null_i64());
@@ -425,12 +437,6 @@ mod tests {
         assert_eq!(optimize_test(c1_lt_lit_null, &schema), expected);
 
         // decimal to decimal
-        // c3 < Decimal(123,10,0) -> c3 < CAST(DECIMAL(123,10,0) AS DECIMAL(18,2)) -> c3 < DECIMAL(12300,18,2)
-        let expr_lt =
-            cast(col("c3"), DataType::Decimal128(10, 0)).lt(lit_decimal(123, 10, 0));
-        let expected = col("c3").lt(lit_decimal(12300, 18, 2));
-        assert_eq!(optimize_test(expr_lt, &schema), expected);
-
         // c3 < Decimal(1230,10,3) -> c3 < CAST(DECIMAL(1230,10,3) AS DECIMAL(18,2)) -> c3 < DECIMAL(123,18,2)
         let expr_lt =
             cast(col("c3"), DataType::Decimal128(10, 3)).lt(lit_decimal(1230, 10, 3));
@@ -591,6 +597,25 @@ mod tests {
         assert_eq!(optimize_test(expr_lt, &schema), expected);
     }
 
+    #[test]
+    fn a_cast_that_removes_digits_or_moves_a_time_stays() {
+        let schema = expr_test_schema();
+        let second = DataType::Timestamp(TimeUnit::Second, None);
+        let zone = DataType::Timestamp(TimeUnit::Nanosecond, Some("+05:00".into()));
+        let in_zone = ScalarValue::TimestampNanosecond(Some(7), Some("+05:00".into()));
+        let seven = lit(ScalarValue::TimestampSecond(Some(7), None));
+        for expr in [
+            cast(col("ts_nano_none"), second.clone()).eq(seven.clone()),
+            cast(col("ts_nano_none"), second).in_list(
+                vec![seven.clone(), seven.clone(), seven.clone(), seven],
+                false,
+            ),
+            cast(col("ts_nano_none"), zone).lt(lit(in_zone)),
+        ] {
+            assert_eq!(optimize_test(expr.clone(), &schema), expr);
+        }
+    }
+
     fn optimize_test(expr: Expr, schema: &DFSchemaRef) -> Expr {
         let props = ExecutionProps::new();
         let simplifier = ExprSimplifier::new(
@@ -648,7 +673,7 @@ mod tests {
     }
 
     fn lit_timestamp_nano_utc(ts: i64) -> Expr {
-        let utc = Some("+0:00".into());
+        let utc = Some("+00:00".into());
         lit(ScalarValue::TimestampNanosecond(Some(ts), utc))
     }
 
@@ -658,7 +683,7 @@ mod tests {
 
     // this is the type that now() returns
     fn timestamp_nano_utc_type() -> DataType {
-        let utc = Some("+0:00".into());
+        let utc = Some("+00:00".into());
         DataType::Timestamp(TimeUnit::Nanosecond, utc)
     }
 

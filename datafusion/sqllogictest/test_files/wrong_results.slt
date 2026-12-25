@@ -1,0 +1,169 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+
+#   http://www.apache.org/licenses/LICENSE-2.0
+
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Queries that gave a wrong result without an error in version 52.5.
+
+statement ok
+CREATE TABLE t AS SELECT value AS id, (value * 7) % 120 AS k, 'H' || (value % 5) AS h,
+  CASE WHEN value % 3 > 0 THEN value END AS x,
+  arrow_cast(value * 500000000, 'Timestamp(Nanosecond, None)') AS ts
+FROM generate_series(0, 399);
+
+# A regular expression without the case (issue 22726)
+query IIIII
+SELECT count(*) FILTER (WHERE h ~* '^h1$'), count(*) FILTER (WHERE h ~* '^(h1|h2)$'),
+  count(*) FILTER (WHERE h !~* '^h1$'), count(*) FILTER (WHERE h ~ '^h1$'),
+  count(*) FILTER (WHERE h ~* '^$')
+FROM t;
+----
+80 160 320 0 0
+
+query B
+SELECT 'A\b' ~* '^a\\B$';
+----
+true
+
+# A filter with an integer division (issue 26779)
+query I
+SELECT k FROM t WHERE k / 10 = 5 GROUP BY k ORDER BY k;
+----
+50
+51
+52
+53
+54
+55
+56
+57
+58
+59
+
+query II
+SELECT k, id FROM t WHERE k / 10 = 5 ORDER BY k, id LIMIT 4;
+----
+50 110
+50 230
+50 350
+51 93
+
+query II
+SELECT count(*), min(k) FROM t WHERE k / 10 = 5 AND k = 55;
+----
+4 55
+
+query I
+SELECT count(DISTINCT k) FROM (SELECT k FROM t WHERE k / 10 = 5 UNION ALL SELECT k FROM t WHERE k / 10 = 7);
+----
+20
+
+# The range of a value before a cast that removes digits
+query R
+SELECT f FROM (SELECT ((id * 7) % 100) / 10.0::double AS f FROM t WHERE id < 100)
+WHERE arrow_cast(f, 'Int64') = 5 ORDER BY f;
+----
+5
+5.1
+5.2
+5.3
+5.4
+5.5
+5.6
+5.7
+5.8
+5.9
+
+# A comparison after a cast that removes digits or moves the value (issues 22142, 23095, 25941)
+query IIIII
+SELECT count(*) FILTER (WHERE arrow_cast(ts, 'Timestamp(Second, None)') = arrow_cast(7, 'Timestamp(Second, None)')),
+  count(*) FILTER (WHERE arrow_cast(ts, 'Timestamp(Second, None)') <= arrow_cast(7, 'Timestamp(Second, None)')),
+  count(*) FILTER (WHERE arrow_cast(ts, 'Timestamp(Second, None)') IN (arrow_cast(7, 'Timestamp(Second, None)'))),
+  count(*) FILTER (WHERE arrow_cast(ts, 'Timestamp(Nanosecond, Some("+05:00"))') = arrow_cast('1970-01-01T00:00:07+05:00', 'Timestamp(Nanosecond, Some("+05:00"))')),
+  count(*) FILTER (WHERE arrow_cast(ts, 'Timestamp(Nanosecond, Some("UTC"))') = arrow_cast('1970-01-01T00:00:07Z', 'Timestamp(Nanosecond, Some("UTC"))'))
+FROM t;
+----
+2 16 2 1 1
+
+query I
+SELECT count(*) FROM t WHERE arrow_cast(ts, 'Timestamp(Second, None)') = arrow_cast(7, 'Timestamp(Second, None)');
+----
+2
+
+query I
+SELECT count(*) FROM (VALUES (1.2345), (1.2399)) v(d)
+WHERE arrow_cast(arrow_cast(d, 'Decimal128(20, 4)'), 'Decimal128(20, 2)') = arrow_cast(1.23, 'Decimal128(20, 2)');
+----
+1
+
+# NOT IN with NULL (issues 8241, 25340)
+query I
+SELECT count(*) FROM t WHERE id NOT IN (SELECT x FROM t);
+----
+0
+
+query I
+SELECT count(*) FROM t WHERE id NOT IN (SELECT x FROM t WHERE x IS NOT NULL);
+----
+134
+
+query I
+SELECT count(*) FROM t WHERE x NOT IN (SELECT id FROM t WHERE id < 10);
+----
+260
+
+query I
+SELECT count(*) FROM t WHERE x NOT IN (SELECT id FROM t WHERE id < 0);
+----
+400
+
+query I
+SELECT count(*) FROM t WHERE 99999 NOT IN (SELECT x FROM t);
+----
+0
+
+query I
+SELECT count(*) FROM t WHERE 99999 NOT IN (SELECT x FROM t WHERE x > 5);
+----
+400
+
+query I
+SELECT count(*) FROM t a WHERE a.id NOT IN (SELECT b.x FROM t b WHERE b.k = a.k);
+----
+0
+
+# The value of the outer row can be NULL, and the list can be empty for some rows.
+query I
+SELECT count(*) FROM t a WHERE a.x NOT IN (SELECT b.id FROM t b WHERE b.k = a.k AND b.id < 60);
+----
+286
+
+query I
+SELECT count(*) FROM t a WHERE a.id > 50 AND a.id NOT IN (SELECT x FROM t);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM t WHERE id NOT IN (SELECT x FROM t)) WHERE id > 50 AND h = 'H1';
+----
+0
+
+query I
+SELECT count(*) FROM t WHERE NOT (id IN (SELECT x FROM t));
+----
+0
+
+statement ok
+DROP TABLE t;
